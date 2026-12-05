@@ -28,22 +28,19 @@ class VivaMeetingPublisher {
         return { schedule, period: schedule.viva_periods, ...participants, details: meetingDetails(schedule, schedule.viva_periods) };
     }
 
-    async organizer(context) {
-        const mode = this.config.VIVA_ORGANIZER_MODE;
-        let address, authUserId;
-        if (['assigned_supervisor', 'assigned_assessor'].includes(mode)) {
-            const role = mode === 'assigned_supervisor' ? 'Supervisor' : 'Assessor';
-            address = context.people.find(p => p.role === role).email;
-            const users = await this.db.users.findMany({ where: { email: { equals: address, mode: 'insensitive' }, is_active: true }, select: { id: true } });
-            if (users.length !== 1) throw new PublicationError('ORGANIZER_NOT_CONNECTED', `The assigned ${role.toLowerCase()} needs one active local account connected to their own Microsoft calendar.`);
-            authUserId = users[0].id;
-        } else if (mode === 'scheduling_mailbox') {
-            address = email(this.config.VIVA_ORGANIZER_EMAIL);
-            authUserId = Number(this.config.VIVA_ORGANIZER_AUTH_USER_ID);
-            if (!validEmail(address) || !Number.isSafeInteger(authUserId) || authUserId <= 0) throw new PublicationError('ORGANIZER_NOT_CONFIGURED', 'IT must configure the approved VIVA_ORGANIZER_EMAIL and its explicitly authorized VIVA_ORGANIZER_AUTH_USER_ID. No admin-calendar fallback is allowed.');
-        } else {
-            throw new PublicationError('ORGANIZER_NOT_CONFIGURED', 'No authorized viva organizer is configured. Choose assigned_supervisor, assigned_assessor, or an institution-approved scheduling_mailbox in VIVA_ORGANIZER_MODE. Local schedules are retained.');
+    async organizer() {
+        // Publishing is deliberately opt-in. The Academic Admin mailbox is the only
+        // supported organizer; no caller, supervisor, assessor, or student is inferred.
+        if (this.config.VIVA_ORGANIZER_MODE !== 'academic_admin') {
+            throw new PublicationError('ORGANIZER_NOT_CONFIGURED', 'Live publishing is disabled. IT must configure VIVA_ORGANIZER_MODE=academic_admin, VIVA_ORGANIZER_EMAIL and VIVA_ORGANIZER_AUTH_USER_ID for the approved Academic Admin mailbox. No personal admin-calendar fallback is allowed.');
         }
+        const address = email(this.config.VIVA_ORGANIZER_EMAIL);
+        const authUserId = Number(this.config.VIVA_ORGANIZER_AUTH_USER_ID);
+        if (!validEmail(address) || !Number.isSafeInteger(authUserId) || authUserId <= 0) {
+            throw new PublicationError('ORGANIZER_NOT_CONFIGURED', 'IT must configure the approved Academic Admin mailbox and its explicitly authorized local Admin credential account. No invitation was sent.');
+        }
+        const admins = await this.db.users.findMany({ where: { id: authUserId, role: { equals: 'admin', mode: 'insensitive' }, is_active: true }, select: { id: true } });
+        if (admins.length !== 1) throw new PublicationError('ORGANIZER_NOT_CONFIGURED', 'VIVA_ORGANIZER_AUTH_USER_ID must identify one active local Admin account connected to the approved Academic Admin mailbox.');
         return { email: address, authUserId, access: this.config.VIVA_ORGANIZER_ACCESS || 'own', calendarId: this.config.VIVA_ORGANIZER_CALENDAR_ID || null };
     }
 

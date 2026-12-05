@@ -40,6 +40,8 @@ router.post("/periods/:periodId/manual-schedule", verifyRole("admin"), vivaContr
 // ==========================================
 router.get("/periods/:periodId/schedules", verifyRole(["admin", "pm"]), vivaController.getSchedules);
 router.get("/periods/:periodId/availability-review", verifyRole("admin"), vivaController.getAvailabilityReview);
+router.post("/schedules/:scheduleId/check-availability", verifyRole(["admin", "pm"]), vivaController.checkScheduleAvailability);
+router.post("/check-availability", verifyRole(["admin", "pm"]), vivaController.checkCustomAvailability);
 router.put("/schedules/:scheduleId/resolve", verifyRole("admin"), vivaController.resolveVivaSchedule);
 router.get("/eligible-physical-reps", verifyRole("admin"), vivaController.getEligiblePhysicalReps);
 router.put("/schedules/:scheduleId", verifyRole("admin"), vivaController.updateSchedule);

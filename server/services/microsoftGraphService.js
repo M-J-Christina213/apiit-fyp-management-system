@@ -330,6 +330,221 @@ class MicrosoftGraphService {
         return { success: true };
     }
 
+    /**
+     * Check Outlook calendar availability for an array of participant emails via Microsoft Graph.
+     * Uses POST https://graph.microsoft.com/v1.0/me/calendar/getSchedule (or /users/{mailbox}/calendar/getSchedule).
+     * If Microsoft Graph is not configured or mock mode is enabled, safely returns simulated availability.
+     *
+     * @param {Object} params
+     * @param {string[]} params.emails - List of participant email addresses
+     * @param {string|Date} params.startDateTime - Start date/time (ISO string or YYYY-MM-DDTHH:mm:ss)
+     * @param {string|Date} params.endDateTime - End date/time (ISO string or YYYY-MM-DDTHH:mm:ss)
+     * @param {number} [params.authUserId] - Optional user ID whose token to use (defaults to organizer admin)
+     * @param {string} [params.timeZone] - Time zone identifier (default: "Asia/Colombo")
+     * @param {Object} [params.mockResponses] - Injected mock responses for unit testing
+     */
+    static async checkCalendarAvailability({
+        emails = [],
+        startDateTime,
+        endDateTime,
+        authUserId = null,
+        timeZone = "Asia/Colombo",
+        mockResponses = null
+    }) {
+        const cleanEmails = emails.map(e => String(e || "").trim().toLowerCase()).filter(Boolean);
+        if (cleanEmails.length === 0) {
+            return {
+                success: false,
+                error: "At least one participant email address is required.",
+                participants: []
+            };
+        }
+
+        // Format dates as YYYY-MM-DDTHH:mm:ss
+        const formatDate = (val) => {
+            if (!val) return null;
+            const d = val instanceof Date ? val : new Date(val);
+            if (isNaN(d.getTime())) return null;
+            return d.toISOString().replace(/\.\d{3}Z$/, "").slice(0, 19);
+        };
+
+        const formattedStart = formatDate(startDateTime);
+        const formattedEnd = formatDate(endDateTime);
+
+        if (!formattedStart || !formattedEnd) {
+            return {
+                success: false,
+                error: "Valid start and end date/time are required for availability checking.",
+                participants: cleanEmails.map(e => ({ email: e, isAvailable: true, status: "UNKNOWN" }))
+            };
+        }
+
+        // 1. If explicit mock responses injected (for automated unit/integration tests)
+        if (mockResponses) {
+            const participants = cleanEmails.map(email => {
+                const mock = mockResponses[email] || {};
+                const isAvailable = mock.isAvailable !== undefined ? mock.isAvailable : true;
+                return {
+                    email,
+                    isAvailable,
+                    status: isAvailable ? "FREE" : (mock.status || "BUSY"),
+                    source: "mock",
+                    scheduleItems: mock.scheduleItems || []
+                };
+            });
+            const overallAvailable = participants.every(p => p.isAvailable);
+            return {
+                success: true,
+                isMock: true,
+                overallAvailable,
+                participants,
+                message: "Availability evaluated using mocked test data."
+            };
+        }
+
+        // 2. If configured for simulation / mock mode or credentials not configured
+        const isMockMode = process.env.MOCK_MICROSOFT_GRAPH === "true" ||
+                           process.env.VIVA_GRAPH_MOCK === "true" ||
+                           !this.isConfigured();
+
+        if (isMockMode) {
+            // Predictable simulation for development/testing:
+            // Emails with "busy", "unavailable", or "conflict" are simulated as busy
+            const participants = cleanEmails.map(email => {
+                const lower = email.toLowerCase();
+                const isBusy = lower.includes("unavailable") || lower.includes("busy") || lower.includes("conflict");
+                return {
+                    email,
+                    isAvailable: !isBusy,
+                    status: isBusy ? "BUSY" : "FREE",
+                    source: "mock_simulation",
+                    scheduleItems: isBusy ? [{
+                        status: "busy",
+                        subject: "Conflicting Commitment (Simulated)",
+                        start: { dateTime: formattedStart, timeZone },
+                        end: { dateTime: formattedEnd, timeZone }
+                    }] : []
+                };
+            });
+            const overallAvailable = participants.every(p => p.isAvailable);
+            return {
+                success: true,
+                isMock: true,
+                overallAvailable,
+                participants,
+                message: "Evaluated in simulated offline mode. Real Graph API credentials not configured or mock mode enabled."
+            };
+        }
+
+        // 3. Live Microsoft Graph API call
+        try {
+            // Determine auth user ID: explicit parameter, or VIVA_ORGANIZER_AUTH_USER_ID, or first connected admin
+            let targetUserId = authUserId || Number(process.env.VIVA_ORGANIZER_AUTH_USER_ID);
+            if (!targetUserId || isNaN(targetUserId)) {
+                const connectedAdmin = await prisma.users.findFirst({
+                    where: {
+                        role: { equals: "admin", mode: "insensitive" },
+                        microsoft_integration: { is_connected: true }
+                    },
+                    select: { id: true }
+                });
+                if (connectedAdmin) targetUserId = connectedAdmin.id;
+            }
+
+            if (!targetUserId) {
+                return {
+                    success: false,
+                    configured: true,
+                    connected: false,
+                    error: "No connected Microsoft account available to query calendar availability.",
+                    participants: cleanEmails.map(e => ({ email: e, isAvailable: true, status: "UNKNOWN", source: "unverified" }))
+                };
+            }
+
+            const auth = await this.getValidAccessToken(targetUserId);
+            if (!auth?.token) {
+                return {
+                    success: false,
+                    configured: true,
+                    connected: false,
+                    error: "Failed to acquire valid Microsoft Graph access token for availability query.",
+                    participants: cleanEmails.map(e => ({ email: e, isAvailable: true, status: "UNKNOWN", source: "unverified" }))
+                };
+            }
+
+            const requestUrl = "https://graph.microsoft.com/v1.0/me/calendar/getSchedule";
+            const requestBody = {
+                schedules: cleanEmails,
+                startTime: { dateTime: formattedStart, timeZone },
+                endTime: { dateTime: formattedEnd, timeZone },
+                availabilityViewInterval: 30
+            };
+
+            const response = await fetch(requestUrl, {
+                method: "POST",
+                headers: {
+                    Authorization: `Bearer ${auth.token}`,
+                    "Content-Type": "application/json",
+                    Prefer: `outlook.timezone="${timeZone}"`
+                },
+                body: JSON.stringify(requestBody)
+            });
+
+            if (!response.ok) {
+                const errText = await response.text();
+                console.warn(`[MS-GRAPH] getSchedule failed with HTTP ${response.status}: ${errText}`);
+                return {
+                    success: false,
+                    httpStatus: response.status,
+                    error: `Microsoft Graph getSchedule error (${response.statusText}): ${errText}`,
+                    participants: cleanEmails.map(e => ({ email: e, isAvailable: true, status: "UNKNOWN", source: "graph_error" }))
+                };
+            }
+
+            const data = await response.json();
+            const results = Array.isArray(data.value) ? data.value : [];
+
+            const participants = cleanEmails.map(email => {
+                const result = results.find(r => r.scheduleId?.toLowerCase() === email.toLowerCase());
+                if (!result) {
+                    return { email, isAvailable: true, status: "UNKNOWN", source: "graph", scheduleItems: [] };
+                }
+
+                // Parse availabilityView: "0" = free, "1" = tentative, "2" = busy, "3" = out of office, "4" = working elsewhere
+                const viewStr = String(result.availabilityView || "0");
+                const hasBusyDigit = /[1234]/.test(viewStr);
+                const items = Array.isArray(result.scheduleItems) ? result.scheduleItems : [];
+                const isBusy = hasBusyDigit || items.some(item => (item.status || "").toLowerCase() !== "free");
+
+                return {
+                    email,
+                    isAvailable: !isBusy,
+                    status: isBusy ? "BUSY" : "FREE",
+                    availabilityView: viewStr,
+                    scheduleItems: items,
+                    source: "graph",
+                    error: result.error ? result.error.message : null
+                };
+            });
+
+            const overallAvailable = participants.every(p => p.isAvailable);
+            return {
+                success: true,
+                isMock: false,
+                overallAvailable,
+                participants,
+                message: "Outlook calendar availability successfully retrieved via Microsoft Graph."
+            };
+        } catch (error) {
+            console.error("[MS-GRAPH] Availability check exception:", error);
+            return {
+                success: false,
+                error: error.message || "Network exception querying Microsoft Graph availability.",
+                participants: cleanEmails.map(e => ({ email: e, isAvailable: true, status: "UNKNOWN", source: "exception" }))
+            };
+        }
+    }
+
 }
 
 module.exports = MicrosoftGraphService;

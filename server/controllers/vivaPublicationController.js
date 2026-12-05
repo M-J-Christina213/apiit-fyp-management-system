@@ -1,6 +1,7 @@
 const prisma = require('../config/prisma');
 const publisher = require('../services/vivaPublicationService');
 const VivaAuditService = require('../services/vivaAuditService');
+const VivaEmailService = require('../services/vivaEmailService');
 
 exports.publicationSummaries = async schedules => {
     let rows;
@@ -20,10 +21,28 @@ exports.publicationSummaries = async schedules => {
 
 exports.publicationAfterEdit = async scheduleId => {
     const state = await publisher.publicationState(scheduleId);
-    const schedule = await prisma.viva_schedules.findUnique({ where: { id: scheduleId } });
+    const schedule = await prisma.viva_schedules.findUnique({
+        where: { id: scheduleId },
+        include: { students: { include: { batches: true } }, supervisors: true, assessors: true, viva_periods: true }
+    });
     if (state?.graph_event_id) {
         const result = await publisher.publish(scheduleId);
-        if (!result.success) await prisma.viva_schedules.update({ where: { id: scheduleId }, data: { outlook_sync_status: result.status, outlook_sync_error: result.error } });
+        if (!result.success) {
+            await prisma.viva_schedules.update({ where: { id: scheduleId }, data: { outlook_sync_status: result.status, outlook_sync_error: result.error } });
+        } else if (schedule) {
+            await VivaEmailService.sendRescheduleNotifications({
+                schedule,
+                student: schedule.students,
+                supervisor: schedule.supervisors,
+                assessor: schedule.assessors,
+                previousDetails: "Confirmed Viva Slot",
+                updatedDetails: {
+                    date: schedule.date ? schedule.date.toISOString().slice(0, 10) : "TBA",
+                    time: schedule.start_time ? schedule.start_time.toISOString().slice(11, 16) : "TBA",
+                    venue: schedule.venue
+                }
+            }).catch(err => console.warn("[VIVA-NOTIFICATION] Reschedule notice error:", err.message));
+        }
         return result;
     }
     if (schedule?.outlook_event_id) return { success: false, status: 'FAILED', error: 'Legacy event ownership requires deliberate review; the calendar event was not changed.' };
@@ -34,7 +53,19 @@ async function publishPeriod(req, res, finalize = false) {
     const periodId = Number(req.params.id || req.params.periodId);
     if (!Number.isSafeInteger(periodId) || periodId <= 0) return res.status(400).json({ error: 'Invalid Viva Period ID' });
     try {
-        const period = await prisma.viva_periods.findUnique({ where: { id: periodId }, include: { viva_schedules: true } });
+        const period = await prisma.viva_periods.findUnique({
+            where: { id: periodId },
+            include: {
+                viva_schedules: {
+                    include: {
+                        students: { include: { batches: true } },
+                        supervisors: true,
+                        assessors: true,
+                        viva_periods: true
+                    }
+                }
+            }
+        });
         if (!period) return res.status(404).json({ error: 'Viva Period not found' });
         if (period.status === 'CANCELLED') return res.status(409).json({ error: 'Cancelled periods cannot be republished.' });
         const schedules = period.viva_schedules.filter(s => s.status !== 'CANCELLED');
@@ -53,6 +84,18 @@ async function publishPeriod(req, res, finalize = false) {
                 outlook_sync_status: result.status, outlook_sync_error: result.success ? null : result.error,
                 ...(result.success ? { status: 'PUBLISHED' } : {})
             } });
+
+            if (result.success) {
+                // Stage 4: Send official confirmation emails/in-app notifications to student, supervisor, assessor
+                await VivaEmailService.sendConfirmationNotifications({
+                    schedule,
+                    period,
+                    student: schedule.students,
+                    supervisor: schedule.supervisors,
+                    assessor: schedule.assessors,
+                    teamsLink: result.teamsJoinUrl || schedule.teams_join_url
+                }).catch(err => console.warn(`[VIVA-EMAIL] Confirmation email dispatch warning for schedule #${schedule.id}:`, err.message));
+            }
         }
         const syncSuccessCount = results.filter(r => r.success).length;
         const syncFailedCount = results.length - syncSuccessCount;
@@ -90,9 +133,33 @@ exports.deleteSchedule = async (req, res) => {
     const id = Number(req.params.scheduleId);
     if (!Number.isSafeInteger(id) || id <= 0) return res.status(400).json({ error: 'Invalid schedule ID' });
     try {
+        const schedule = await prisma.viva_schedules.findUnique({
+            where: { id },
+            include: { students: true, supervisors: true, assessors: true }
+        });
         const result = await publisher.cancel(id);
         if (!result.success) return res.status(409).json({ error: result.error, code: result.code });
         await prisma.viva_schedules.update({ where: { id }, data: { status: 'CANCELLED', outlook_sync_status: 'CANCELLED', outlook_sync_error: null } });
+
+        if (schedule) {
+            await VivaEmailService.sendCancellationNotifications({
+                schedule,
+                student: schedule.students,
+                supervisor: schedule.supervisors,
+                assessor: schedule.assessors,
+                reason: req.body?.reason || 'Cancelled by Administrator'
+            }).catch(err => console.warn('[VIVA-EMAIL] Cancellation email warning:', err.message));
+
+            await VivaAuditService.log({
+                viva_period_id: schedule.viva_period_id,
+                viva_schedule_id: id,
+                action: 'SCHEDULE_CANCELLED',
+                performed_by: req.headers['x-user-email'] || 'Admin',
+                role: 'ADMIN',
+                details: `Admin cancelled Viva session for student ${schedule.students?.student_name || 'N/A'} (${schedule.students?.cb_no || 'N/A'}). Outlook meeting cancellation dispatched.`
+            }).catch(err => console.warn('[VIVA-AUDIT] Cancellation log warning:', err.message));
+        }
+
         return res.json({ message: result.message, status: 'CANCELLED' });
     } catch (error) { return res.status(500).json({ error: error.message }); }
 };

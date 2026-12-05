@@ -53,6 +53,12 @@ const KNOWN_AADSTS_ERRORS = {
         summary: "The client secret provided by the backend application is invalid or expired.",
         recommendation: "Generate a new client secret in the Azure Portal App Registration and update AZURE_CLIENT_SECRET in the server .env file."
     },
+    AADSTS7000222: {
+        category: "EXPIRED_CLIENT_SECRET",
+        title: "Expired Client Secret Keys",
+        summary: "The provided client secret key for the Microsoft Entra ID application has expired.",
+        recommendation: "Open Azure Portal > App Registrations > [FYPMS App] > Certificates & secrets > + New client secret. Copy the new secret 'Value' and update AZURE_CLIENT_SECRET in the server .env file."
+    },
     invalid_grant: {
         category: "AUTHORIZATION_GRANT_ERROR",
         title: "Invalid Authorization Grant",

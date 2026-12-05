@@ -920,13 +920,25 @@ exports.updateSchedule = async (req, res) => {
 
         const publication = await VivaPublicationController.publicationAfterEdit(scheduleId);
 
+        const prevDateStr = existing.date ? existing.date.toISOString().slice(0, 10) : "TBA";
+        const prevStartStr = existing.start_time ? existing.start_time.toISOString().slice(11, 16) : "TBA";
+        const prevEndStr = existing.end_time ? existing.end_time.toISOString().slice(11, 16) : "TBA";
+        const prevVenue = existing.venue || "TBA";
+
+        const newDateStr = updatedSchedule.date ? updatedSchedule.date.toISOString().slice(0, 10) : prevDateStr;
+        const newStartStr = updatedSchedule.start_time ? updatedSchedule.start_time.toISOString().slice(11, 16) : prevStartStr;
+        const newEndStr = updatedSchedule.end_time ? updatedSchedule.end_time.toISOString().slice(11, 16) : prevEndStr;
+        const newVenue = updatedSchedule.venue || prevVenue;
+
+        const changeDetails = `Admin updated Viva schedule slot. Previous: [Date: ${prevDateStr}, Time: ${prevStartStr}–${prevEndStr}, Venue: ${prevVenue}]. New: [Date: ${newDateStr}, Time: ${newStartStr}–${newEndStr}, Venue: ${newVenue}]. Changed by: ${req.headers["x-user-email"] || "Admin"}`;
+
         await VivaAuditService.log({
             viva_period_id: existing.viva_period_id,
             viva_schedule_id: scheduleId,
             action: "SCHEDULE_UPDATED",
             performed_by: req.headers["x-user-email"] || "Admin",
             role: "ADMIN",
-            details: `Admin updated Viva schedule slot. Confirmation status reset: ${hasTimeOrVenueChanged}`
+            details: changeDetails
         });
 
         res.status(200).json({
@@ -1471,13 +1483,25 @@ exports.resolveVivaSchedule = async (req, res) => {
             include: { students: true, supervisors: true, assessors: true, physical_rep_user: true }
         });
 
+        const prevDateStr = schedule.date ? schedule.date.toISOString().slice(0, 10) : "TBA";
+        const prevStartStr = schedule.start_time ? schedule.start_time.toISOString().slice(11, 16) : "TBA";
+        const prevEndStr = schedule.end_time ? schedule.end_time.toISOString().slice(11, 16) : "TBA";
+        const prevVenue = schedule.venue || "TBA";
+
+        const newDateStr = updatedSchedule.date ? updatedSchedule.date.toISOString().slice(0, 10) : prevDateStr;
+        const newStartStr = updatedSchedule.start_time ? updatedSchedule.start_time.toISOString().slice(11, 16) : prevStartStr;
+        const newEndStr = updatedSchedule.end_time ? updatedSchedule.end_time.toISOString().slice(11, 16) : prevEndStr;
+        const newVenue = updatedSchedule.venue || prevVenue;
+
+        const resolutionDetails = `Admin resolved schedule slot. Previous: [Date: ${prevDateStr}, Time: ${prevStartStr}–${prevEndStr}, Venue: ${prevVenue}]. New: [Date: ${newDateStr}, Time: ${newStartStr}–${newEndStr}, Venue: ${newVenue}]. Supervisor: ${supMode}, Assessor: ${assMode}, Rep: ${updatedSchedule.physical_rep_name || 'None'}. Changed by: ${req.headers["x-user-email"] || "Admin"}`;
+
         await VivaAuditService.log({
             viva_period_id: schedule.viva_period_id,
             viva_schedule_id: scheduleId,
             action: "ADMIN_RESOLVED_SCHEDULE",
             performed_by: req.headers["x-user-email"] || "Admin",
             role: "ADMIN",
-            details: `Admin resolved schedule slot. Supervisor: ${supMode}, Assessor: ${assMode}, Rep: ${updatedSchedule.physical_rep_name || 'None'}`
+            details: resolutionDetails
         });
 
         const publication = await VivaPublicationController.publicationAfterEdit(scheduleId);
@@ -1485,6 +1509,150 @@ exports.resolveVivaSchedule = async (req, res) => {
     } catch (error) {
         console.error("Resolve Viva Schedule Error:", error);
         res.status(500).json({ error: "Failed to resolve Viva schedule", details: error.message });
+    }
+};
+
+// ======================================================
+// 16D. CHECK VIVA SCHEDULE AVAILABILITY (GRAPH & INTERNAL)
+// ======================================================
+exports.checkScheduleAvailability = async (req, res) => {
+    const scheduleId = parseInt(req.params.scheduleId);
+    if (isNaN(scheduleId)) return res.status(400).json({ error: "Invalid Schedule ID" });
+
+    try {
+        const schedule = await prisma.viva_schedules.findUnique({
+            where: { id: scheduleId },
+            include: {
+                students: { include: { batches: true } },
+                supervisors: true,
+                assessors: true,
+                physical_rep_user: true,
+                viva_periods: true
+            }
+        });
+        if (!schedule) return res.status(404).json({ error: "Viva Schedule not found" });
+
+        const dateStr = req.body.date || (schedule.date ? schedule.date.toISOString().slice(0, 10) : null);
+        const startTimeStr = req.body.start_time || (schedule.start_time ? schedule.start_time.toISOString().slice(11, 16) : null);
+        const endTimeStr = req.body.end_time || (schedule.end_time ? schedule.end_time.toISOString().slice(11, 16) : null);
+
+        if (!dateStr || !startTimeStr || !endTimeStr) {
+            return res.status(400).json({
+                error: "Schedule must have a valid date, start time, and end time to evaluate availability."
+            });
+        }
+
+        // 1. Evaluate internal scheduling conflicts within the database
+        const targetDate = new Date(dateStr);
+        const startMins = VivaValidationService.timeToMinutes(startTimeStr);
+        const endMins = VivaValidationService.timeToMinutes(endTimeStr);
+
+        const internalOverlaps = await prisma.viva_schedules.findMany({
+            where: {
+                id: { not: scheduleId },
+                date: targetDate,
+                status: { notIn: ["CANCELLED"] }
+            },
+            include: {
+                students: true,
+                supervisors: true,
+                assessors: true
+            }
+        });
+
+        const internalConflicts = [];
+        for (const other of internalOverlaps) {
+            if (other.start_time && other.end_time) {
+                const oStart = other.start_time.getUTCHours() * 60 + other.start_time.getUTCMinutes();
+                const oEnd = other.end_time.getUTCHours() * 60 + other.end_time.getUTCMinutes();
+                const overlaps = startMins < oEnd && endMins > oStart;
+                if (overlaps) {
+                    if (schedule.supervisor_id && other.supervisor_id === schedule.supervisor_id) {
+                        internalConflicts.push(`Supervisor '${schedule.supervisors?.name}' is already assigned to ${other.students?.student_name} during this slot.`);
+                    }
+                    if (schedule.assessor_id && other.assessor_id === schedule.assessor_id) {
+                        internalConflicts.push(`Assessor '${schedule.assessors?.name}' is already assigned to ${other.students?.student_name} during this slot.`);
+                    }
+                    if (schedule.venue && schedule.venue !== "TBA" && schedule.venue !== "Microsoft Teams" && other.venue === schedule.venue) {
+                        internalConflicts.push(`Venue '${schedule.venue}' is booked by another viva session during this slot.`);
+                    }
+                }
+            }
+        }
+
+        // 2. Query external Microsoft Graph calendar availability for supervisor and assessor
+        const emails = [schedule.supervisors?.email, schedule.assessors?.email].filter(Boolean);
+        const startIso = `${dateStr}T${startTimeStr}:00`;
+        const endIso = `${dateStr}T${endTimeStr}:00`;
+
+        const graphResult = await MicrosoftGraphService.checkCalendarAvailability({
+            emails,
+            startDateTime: startIso,
+            endDateTime: endIso,
+            mockResponses: req.body.mockResponses || null
+        });
+
+        const participants = [
+            {
+                role: "Supervisor",
+                id: schedule.supervisor_id,
+                name: schedule.supervisors?.name || "Unassigned",
+                email: schedule.supervisors?.email || null,
+                graphAvailability: graphResult.participants?.find(p => p.email?.toLowerCase() === schedule.supervisors?.email?.toLowerCase()) || null
+            },
+            {
+                role: "Assessor",
+                id: schedule.assessor_id,
+                name: schedule.assessors?.name || "Unassigned",
+                email: schedule.assessors?.email || null,
+                graphAvailability: graphResult.participants?.find(p => p.email?.toLowerCase() === schedule.assessors?.email?.toLowerCase()) || null
+            }
+        ];
+
+        const hasExternalConflict = graphResult.participants?.some(p => !p.isAvailable);
+        const overallAvailable = internalConflicts.length === 0 && !hasExternalConflict;
+
+        res.status(200).json({
+            scheduleId,
+            date: dateStr,
+            startTime: startTimeStr,
+            endTime: endTimeStr,
+            overallAvailable,
+            hasInternalConflict: internalConflicts.length > 0,
+            hasExternalConflict,
+            internalConflicts,
+            graphStatus: graphResult,
+            participants
+        });
+    } catch (error) {
+        console.error("Check Schedule Availability Error:", error);
+        res.status(500).json({ error: "Failed to check schedule availability", details: error.message });
+    }
+};
+
+exports.checkCustomAvailability = async (req, res) => {
+    const { emails, date, start_time, end_time, timeZone, mockResponses } = req.body;
+    if (!emails || !Array.isArray(emails) || emails.length === 0) {
+        return res.status(400).json({ error: "emails array is required." });
+    }
+    if (!date || !start_time || !end_time) {
+        return res.status(400).json({ error: "date, start_time, and end_time are required." });
+    }
+
+    try {
+        const startIso = `${date}T${start_time}:00`;
+        const endIso = `${date}T${end_time}:00`;
+        const result = await MicrosoftGraphService.checkCalendarAvailability({
+            emails,
+            startDateTime: startIso,
+            endDateTime: endIso,
+            timeZone: timeZone || "Asia/Colombo",
+            mockResponses: mockResponses || null
+        });
+        res.status(200).json(result);
+    } catch (error) {
+        console.error("Check Custom Availability Error:", error);
+        res.status(500).json({ error: "Failed to evaluate custom availability", details: error.message });
     }
 };
 
@@ -2232,26 +2400,118 @@ exports.getMyStudentViva = async (req, res) => {
 // ======================================================
 exports.getPMVivaOverview = async (req, res) => {
     const periodId = req.params.periodId ? parseInt(req.params.periodId) : null;
+    const scope = (req.query.scope || "all").toLowerCase();
 
     try {
-        const where = periodId ? { id: periodId } : { status: { in: ["FINALIZED", "PUBLISHED"] } };
+        let periodWhere = {};
+        if (periodId) {
+            periodWhere = { id: periodId };
+        } else if (scope === "finalized_only") {
+            periodWhere = { status: { in: ["FINALIZED", "PUBLISHED"] } };
+        } else {
+            periodWhere = { status: { not: "CANCELLED" } };
+        }
+
         const periods = await prisma.viva_periods.findMany({
-            where,
+            where: periodWhere,
             include: {
+                viva_period_batches: {
+                    include: { batches: true }
+                },
                 viva_schedules: {
-                    where: { status: { in: ["FINALIZED", "PUBLISHED"] } },
+                    where: scope === "finalized_only"
+                        ? { status: { in: ["FINALIZED", "PUBLISHED"] } }
+                        : { status: { not: "CANCELLED" } },
                     include: {
                         students: { include: { batches: true } },
                         supervisors: true,
                         assessors: true,
-                        physical_rep_user: true
-                    }
+                        physical_rep_user: true,
+                        viva_confirmations: true,
+                        viva_change_requests: true
+                    },
+                    orderBy: [{ date: "asc" }, { start_time: "asc" }]
                 }
             },
             orderBy: { start_date: "desc" }
         });
 
-        res.status(200).json(periods);
+        const allSchedules = periods.flatMap(period => period.viva_schedules);
+        const publications = await VivaPublicationController.publicationSummaries(allSchedules);
+
+        // Precompute overlaps across all active schedules for PM conflict detection
+        const decoratedPeriods = periods.map(period => {
+            const enrichedSchedules = period.viva_schedules.map(sch => {
+                const pub = publications.get(sch.id);
+
+                // Detect overlaps across all loaded schedules
+                const conflicts = [];
+                if (sch.date && sch.start_time && sch.end_time) {
+                    const schDateStr = sch.date.toISOString().slice(0, 10);
+                    const schStartMins = sch.start_time.getUTCHours() * 60 + sch.start_time.getUTCMinutes();
+                    const schEndMins = sch.end_time.getUTCHours() * 60 + sch.end_time.getUTCMinutes();
+
+                    for (const other of allSchedules) {
+                        if (other.id !== sch.id && other.date && other.start_time && other.end_time) {
+                            const oDateStr = other.date.toISOString().slice(0, 10);
+                            if (oDateStr === schDateStr) {
+                                const oStart = other.start_time.getUTCHours() * 60 + other.start_time.getUTCMinutes();
+                                const oEnd = other.end_time.getUTCHours() * 60 + other.end_time.getUTCMinutes();
+                                const overlaps = schStartMins < oEnd && schEndMins > oStart;
+                                if (overlaps) {
+                                    if (sch.supervisor_id && other.supervisor_id === sch.supervisor_id) {
+                                        conflicts.push(`Supervisor '${sch.supervisors?.name}' overlapping with ${other.students?.student_name}`);
+                                    }
+                                    if (sch.assessor_id && other.assessor_id === sch.assessor_id) {
+                                        conflicts.push(`Assessor '${sch.assessors?.name}' overlapping with ${other.students?.student_name}`);
+                                    }
+                                    if (sch.venue && sch.venue !== "TBA" && sch.venue !== "Microsoft Teams" && other.venue === sch.venue) {
+                                        conflicts.push(`Venue '${sch.venue}' double-booked`);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Availability responses evaluation
+                const supConf = (sch.viva_confirmations || []).find(c => c.role === "SUPERVISOR");
+                const assConf = (sch.viva_confirmations || []).find(c => c.role === "ASSESSOR");
+                const supChange = (sch.viva_change_requests || []).find(c => c.role === "SUPERVISOR" && c.status === "PENDING");
+                const assChange = (sch.viva_change_requests || []).find(c => c.role === "ASSESSOR" && c.status === "PENDING");
+
+                const supervisorStatus = supChange ? "ALTERNATIVE_SUGGESTED" : (supConf?.status || "PENDING");
+                const assessorStatus = assChange ? "ALTERNATIVE_SUGGESTED" : (assConf?.status || "PENDING");
+                const hasOutstandingResponses = supervisorStatus !== "CONFIRMED" || assessorStatus !== "CONFIRMED";
+
+                let confirmationStatus = "PENDING";
+                if (sch.status === "PUBLISHED") confirmationStatus = "PUBLISHED";
+                else if (sch.status === "FINALIZED") confirmationStatus = "FINALIZED";
+                else if (supChange || assChange) confirmationStatus = "CHANGE_REQUESTED";
+                else if (supervisorStatus === "CONFIRMED" && assessorStatus === "CONFIRMED") confirmationStatus = "READY";
+                else if (supervisorStatus === "CONFIRMED") confirmationStatus = "SUPERVISOR_CONFIRMED";
+                else if (assessorStatus === "CONFIRMED") confirmationStatus = "ASSESSOR_CONFIRMED";
+
+                return {
+                    ...sch,
+                    publication: pub,
+                    conflicts,
+                    hasConflicts: conflicts.length > 0,
+                    supervisorStatus,
+                    assessorStatus,
+                    hasOutstandingResponses,
+                    confirmationStatus,
+                    batchCode: sch.batch_code || sch.students?.batches?.batch_code || "FYP"
+                };
+            });
+
+            return {
+                ...period,
+                viva_schedules: enrichedSchedules
+            };
+        });
+
+        res.status(200).json(decoratedPeriods);
     } catch (error) {
         console.error("Get PM Viva Overview Error:", error);
         res.status(500).json({ error: "Failed to fetch PM overview", details: error.message });

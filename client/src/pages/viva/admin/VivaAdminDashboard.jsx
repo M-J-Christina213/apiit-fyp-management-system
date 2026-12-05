@@ -40,6 +40,8 @@ export default function VivaAdminDashboard() {
   const [selectedPeriodId, setSelectedPeriodId] = useState("");
   const [schedules, setSchedules] = useState([]);
   const [invitationPreview, setInvitationPreview] = useState(null);
+  const [availabilityResult, setAvailabilityResult] = useState(null);
+  const [availabilityLoading, setAvailabilityLoading] = useState(false);
   const [batches, setBatches] = useState([]);
   const [supervisors, setSupervisors] = useState([]);
   const [assessors, setAssessors] = useState([]);
@@ -588,6 +590,23 @@ export default function VivaAdminDashboard() {
       if (!response.ok) throw new Error(data.error || "Preview failed");
       setInvitationPreview(data);
     } catch (error) { setMessage({ type: "error", text: error.message }); }
+  };
+
+  const handleCheckAvailability = async (scheduleId) => {
+    setAvailabilityLoading(true);
+    try {
+      const res = await fetch(`/api/viva/schedules/${scheduleId}/check-availability`, {
+        method: "POST",
+        headers: adminHeaders
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || "Failed to check availability.");
+      setAvailabilityResult(data);
+    } catch (err) {
+      alert("Availability Check Failed: " + err.message);
+    } finally {
+      setAvailabilityLoading(false);
+    }
   };
 
   // Retry Outlook Sync
@@ -1280,8 +1299,11 @@ export default function VivaAdminDashboard() {
                           </td>
                           <td className="p-3.5">
                             <VivaPublicationStatus schedule={sch} />
-                            <button type="button" onClick={() => handleInvitationPreview(sch.id)} className="mt-2 underline text-indigo-700">Preview invitation</button>
-                            {["FINALIZED", "PUBLISHED"].includes(sch.status) && <button type="button" onClick={() => handleRetrySync(sch.id)} disabled={actionLoading || sch.publication?.status === "PUBLISHING"} className="ml-2 underline text-indigo-700">Publish / retry</button>}
+                            <div className="flex flex-col gap-1 mt-2">
+                              <button type="button" onClick={() => handleInvitationPreview(sch.id)} className="text-left text-xs underline text-indigo-700 hover:text-indigo-900">Preview invitation</button>
+                              <button type="button" onClick={() => handleCheckAvailability(sch.id)} disabled={availabilityLoading} className="text-left text-xs underline text-slate-600 hover:text-indigo-700">Check availability</button>
+                              {["FINALIZED", "PUBLISHED"].includes(sch.status) && <button type="button" onClick={() => handleRetrySync(sch.id)} disabled={actionLoading || sch.publication?.status === "PUBLISHING"} className="text-left text-xs underline text-indigo-700">Publish / retry</button>}
+                            </div>
                           </td>
                           <td className="p-3.5 text-right space-x-1">
                             <button
@@ -2330,6 +2352,73 @@ export default function VivaAdminDashboard() {
         <p className="text-sm text-slate-600 my-2">Dry run only. No invitations sent. {invitationPreview.organizerError || "Organizer authorization is checked when publishing."}</p>
         <iframe title="Viva invitation HTML preview" sandbox="" srcDoc={invitationPreview.html} className="w-full h-[65vh] border rounded" />
       </div></div>}
+
+      {availabilityResult && (
+        <div className="fixed inset-0 z-50 bg-slate-900/50 p-4 flex items-center justify-center">
+          <div role="dialog" aria-label="Availability check" className="bg-white rounded-2xl p-6 w-full max-w-lg shadow-xl">
+            <div className="flex justify-between items-center pb-3 border-b border-slate-100">
+              <h3 className="font-bold text-slate-900 text-base flex items-center gap-2">
+                <Clock className="w-5 h-5 text-indigo-600" />
+                <span>Outlook Calendar & Conflict Check</span>
+              </h3>
+              <button onClick={() => setAvailabilityResult(null)} className="text-slate-400 hover:text-slate-600">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="mt-4 space-y-4 text-xs">
+              <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
+                <p><strong className="text-slate-700">Slot:</strong> {availabilityResult.date} | {availabilityResult.startTime} – {availabilityResult.endTime}</p>
+                <p className="mt-1">
+                  <strong className="text-slate-700">Verdict:</strong>{" "}
+                  {availabilityResult.overallAvailable ? (
+                    <span className="text-emerald-700 font-bold">Free (No Conflicts Detected)</span>
+                  ) : (
+                    <span className="text-rose-700 font-bold">Unavailable / Conflicts Detected</span>
+                  )}
+                </p>
+              </div>
+
+              {availabilityResult.internalConflicts?.length > 0 && (
+                <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800">
+                  <p className="font-bold flex items-center gap-1"><AlertTriangle className="w-4 h-4" /> Internal System Conflicts:</p>
+                  <ul className="list-disc pl-5 mt-1 space-y-0.5">
+                    {availabilityResult.internalConflicts.map((c, i) => <li key={i}>{c}</li>)}
+                  </ul>
+                </div>
+              )}
+
+              <div className="space-y-2">
+                <p className="font-bold text-slate-800">Participant Calendar Availability:</p>
+                {availabilityResult.participants?.map((p, i) => (
+                  <div key={i} className="flex items-center justify-between p-2.5 rounded-lg border border-slate-200 bg-white">
+                    <div>
+                      <p className="font-semibold text-slate-800">{p.role}: {p.name}</p>
+                      <p className="text-slate-400 text-[11px]">{p.email || "No email"}</p>
+                    </div>
+                    <span className={`px-2 py-0.5 rounded text-[11px] font-bold ${
+                      p.graphAvailability?.isAvailable !== false ? "bg-emerald-100 text-emerald-800" : "bg-rose-100 text-rose-800"
+                    }`}>
+                      {p.graphAvailability?.isAvailable !== false ? "Available" : "Busy"}
+                    </span>
+                  </div>
+                ))}
+              </div>
+
+              <p className="text-[11px] text-slate-400">
+                Evaluated against Microsoft Graph getSchedule API and internal FYPMS schedule matrix.
+              </p>
+            </div>
+            <div className="mt-6 flex justify-end">
+              <button
+                onClick={() => setAvailabilityResult(null)}
+                className="px-4 py-2 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl font-semibold text-xs"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* MODAL: SUGGEST ALTERNATIVE DATE/TIME */}
       {showSuggestAltModal && activeChangeReq && (

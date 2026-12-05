@@ -4,6 +4,7 @@
   "description": "",
   "main": "index.js",
   "scripts": {
+    "test": "node --test tests/*.test.cjs",
     "prisma:generate": "prisma generate",
     "prestart": "npm run prisma:generate",
     "start": "nodemon server.js",
