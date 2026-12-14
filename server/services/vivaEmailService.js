@@ -1,8 +1,8 @@
 /**
  * vivaEmailService.js
  * 
- * Generates and handles official Viva Schedule confirmation, rescheduling, 
- * and cancellation email notifications for Students, Supervisors, and Assessors.
+ * Builds legacy viva notice content and records supplementary in-app notifications.
+ * Native Outlook calendar invitations are handled by vivaMeetingPublisher.
  * 
  * Safety Rule: Real email transmission is disabled by default unless ENABLE_LIVE_EMAIL=true.
  * In development and test environments, notifications are recorded in the in-app notifications
@@ -63,7 +63,7 @@ class VivaEmailService {
                         ` : ""}
 
                         <p style="font-size: 12px; color: #64748b; margin-top: 24px; border-top: 1px solid #e2e8f0; padding-top: 16px;">
-                            This is an official automated notification from APIIT FYP Management System. Calendar invitations have also been dispatched to your Outlook calendar. If you require immediate assistance or have queries, please contact the FYP Academic Administration Office.
+                            This message is a prepared FYP schedule notice. Native Outlook calendar invitations are managed separately by the viva calendar publisher. If you require assistance, please contact the FYP Academic Administration Office.
                         </p>
                     </div>
                 </div>
@@ -149,22 +149,16 @@ class VivaEmailService {
                 console.warn(`[VIVA-EMAIL] In-app notification warning for ${recipient.role}:`, notifyErr.message);
             }
 
-            // In live environment (if ENABLE_LIVE_EMAIL=true), send email via institutional SMTP / Graph mail
-            const liveSent = false;
-            if (process.env.ENABLE_LIVE_EMAIL === "true" && recipient.email) {
-                // Future institutional SMTP / Graph sendMail hook
-                console.log(`[VIVA-EMAIL] Live email transmission enabled: Dispatching to ${recipient.email}`);
-            } else {
-                console.log(`[VIVA-EMAIL] [DRY RUN / SIMULATION] Confirmation email prepared for ${recipient.role} (${recipient.email || recipient.name}) - Subject: "${recipient.subject}"`);
-            }
+            // Calendar invitations are sent by the canonical Graph event publisher. This legacy
+            // template service intentionally does not send ordinary email as a substitute.
+            console.log(`[VIVA-NOTIFICATION] In-app confirmation recorded for ${recipient.role} (${recipient.email || recipient.name}). No ordinary email was sent.`);
 
             results.push({
                 recipient: recipient.role,
                 name: recipient.name,
                 email: recipient.email,
                 subject: recipient.subject,
-                dispatched: true,
-                liveSent,
+                emailSent: false,
                 htmlLength: html.length
             });
         }

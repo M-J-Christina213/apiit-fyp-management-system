@@ -203,10 +203,10 @@ class MicrosoftGraphService {
     /**
      * Get valid access token for a specific user ID
      */
-    static async getValidAccessToken(userId) {
+    static async getValidAccessToken(userId, { db = prisma, fetchImpl = fetch, credentials = null } = {}) {
         if (!userId) return null;
 
-        const integration = await prisma.microsoft_integrations.findUnique({
+        const integration = await db.microsoft_integrations.findUnique({
             where: { user_id: Number(userId) }
         });
 
@@ -214,18 +214,16 @@ class MicrosoftGraphService {
             return null;
         }
 
-        // Check token expiry (with 5 min buffer)
-        const isExpiring = integration.token_expiry && (new Date(integration.token_expiry).getTime() - Date.now() < 300000);
-
-        if (!isExpiring) {
+        // Refresh before expiry so a queued publication does not start with a stale credential.
+        const expiry = integration.token_expiry ? new Date(integration.token_expiry).getTime() : 0;
+        if (Number.isFinite(expiry) && expiry - Date.now() >= 300000) {
             return { token: integration.access_token, email: integration.microsoft_email };
         }
 
         // Token expired: attempt refresh
-        const { clientId, clientSecret, tenantId } = this.getCredentials();
-        if (!integration.refresh_token || !clientId || !clientSecret) {
-            return { token: integration.access_token, email: integration.microsoft_email };
-        }
+        const { clientId, clientSecret, tenantId } = credentials || this.getCredentials();
+        if (!integration.refresh_token) throw Object.assign(new Error('The organizer access token expired and no refresh token is available. Reconnect the configured Microsoft account.'), { code: 'TOKEN_REFRESH_UNAVAILABLE' });
+        if (!clientId || !clientSecret) throw Object.assign(new Error('Microsoft OAuth client credentials are missing, so the organizer token cannot be refreshed.'), { code: 'TOKEN_REFRESH_UNAVAILABLE' });
 
         try {
             const tokenEndpoint = `https://login.microsoftonline.com/${tenantId}/oauth2/v2.0/token`;
@@ -236,16 +234,22 @@ class MicrosoftGraphService {
                 refresh_token: integration.refresh_token
             });
 
-            const refreshRes = await fetch(tokenEndpoint, {
+            const refreshRes = await fetchImpl(tokenEndpoint, {
                 method: "POST",
                 headers: { "Content-Type": "application/x-www-form-urlencoded" },
-                body: bodyParams.toString()
+                body: bodyParams.toString(),
+                signal: AbortSignal.timeout(20000)
             });
 
-            const refreshedData = await refreshRes.json();
-            if (refreshRes.ok && refreshedData.access_token) {
+            let refreshedData;
+            try { refreshedData = await refreshRes.json(); }
+            catch { throw Object.assign(new Error('Microsoft returned an unreadable token refresh response.'), { code: 'TOKEN_REFRESH_FAILED' }); }
+            if (!refreshRes.ok || !refreshedData.access_token) {
+                throw Object.assign(new Error('Microsoft rejected the organizer token refresh. Reconnect the configured Microsoft account and retry.'), { code: 'TOKEN_REFRESH_FAILED' });
+            }
+            {
                 const expiryDate = new Date(Date.now() + (refreshedData.expires_in || 3600) * 1000);
-                await prisma.microsoft_integrations.update({
+                await db.microsoft_integrations.update({
                     where: { id: integration.id },
                     data: {
                         access_token: refreshedData.access_token,
@@ -256,10 +260,10 @@ class MicrosoftGraphService {
                 return { token: refreshedData.access_token, email: integration.microsoft_email };
             }
         } catch (refreshErr) {
-            console.error("Failed to refresh Microsoft token:", refreshErr.message);
+            console.error(`[MS-AUTH] Organizer token refresh failed (${refreshErr.code || 'TOKEN_REFRESH_FAILED'}).`);
+            if (refreshErr.code) throw refreshErr;
+            throw Object.assign(new Error('Microsoft could not refresh the organizer access token. Reconnect the configured Microsoft account and retry.'), { code: 'TOKEN_REFRESH_FAILED' });
         }
-
-        return { token: integration.access_token, email: integration.microsoft_email };
     }
 
     /**

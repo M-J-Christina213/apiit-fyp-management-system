@@ -85,8 +85,9 @@ async function publishPeriod(req, res, finalize = false) {
                 ...(result.success ? { status: 'PUBLISHED' } : {})
             } });
 
-            if (result.success) {
-                // Stage 4: Send official confirmation emails/in-app notifications to student, supervisor, assessor
+            if (result.success && !result.unchanged) {
+                // Native meeting invitations are emitted by Graph when required attendees are set.
+                // This service only records supplementary in-app notifications; it does not send email.
                 await VivaEmailService.sendConfirmationNotifications({
                     schedule,
                     period,
@@ -100,9 +101,9 @@ async function publishPeriod(req, res, finalize = false) {
         const syncSuccessCount = results.filter(r => r.success).length;
         const syncFailedCount = results.length - syncSuccessCount;
         if (!syncFailedCount) await prisma.viva_periods.update({ where: { id: periodId }, data: { status: 'PUBLISHED' } });
-        await VivaAuditService.log({ viva_period_id: periodId, action: 'INVITATION_PUBLICATION', performed_by: req.headers['x-user-email'] || 'Admin', role: 'ADMIN',
-            details: `${syncSuccessCount} invitation(s) accepted by Microsoft, ${syncFailedCount} failed. Delivery/acceptance not verified.` });
-        const message = `${syncSuccessCount} invitation(s) accepted by Microsoft; ${syncFailedCount} failed. Local schedules are retained. Attendee acceptance is not implied.`;
+        await VivaAuditService.log({ viva_period_id: periodId, action: 'CALENDAR_EVENT_PUBLICATION', performed_by: req.headers['x-user-email'] || 'Admin', role: 'ADMIN',
+            details: `${syncSuccessCount} canonical organizer event(s) synchronized with Microsoft Graph, ${syncFailedCount} failed. Invitation delivery/acceptance not verified.` });
+        const message = `${syncSuccessCount} canonical organizer event(s) synchronized with Microsoft Graph; ${syncFailedCount} failed. Delivery and attendee acceptance are not verified.`;
         return res.status(syncFailedCount ? syncSuccessCount ? 207 : 422 : 200).json({ message,
             ...(syncFailedCount ? { error: results.find(r => !r.success).error } : {}),
             syncSuccessCount, syncFailedCount, successCount: syncSuccessCount, failCount: syncFailedCount, results });

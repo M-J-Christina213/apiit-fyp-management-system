@@ -132,10 +132,14 @@ function generateToken(scopes = 'Calendars.ReadWrite') {
 function createMockGraphFetch({
     eventId = 'mock-event-1',
     shouldFailFirstPost = false,
+    failFirstAttendeeUpdate = false,
+    teamsProvisioningFails = false,
     organizerEmail = 'academic.admin@apiit.lk',
     calls = []
 } = {}) {
     let postAttempts = 0;
+    let attendeePatchAttempts = 0;
+    let graphEvent = null;
     return async (url, options = {}) => {
         const body = options.body && typeof options.body === 'string' ? JSON.parse(options.body) : options.body;
         calls.push({ url, method: options.method, body });
@@ -164,22 +168,29 @@ function createMockGraphFetch({
         // 3. Event creation endpoint
         if (options.method === 'POST' && path.endsWith('/events')) {
             postAttempts += 1;
+            graphEvent = {
+                id: eventId,
+                subject: body?.subject,
+                start: body?.start,
+                end: body?.end,
+                location: body?.location,
+                attendees: body?.attendees || [],
+                organizer: { emailAddress: { address: organizerEmail } },
+                isOrganizer: true,
+                isCancelled: false,
+                isOnlineMeeting: Boolean(body?.isOnlineMeeting),
+                onlineMeetingProvider: body?.onlineMeetingProvider,
+                onlineMeeting: body?.isOnlineMeeting && !teamsProvisioningFails
+                    ? { id: 'teams-meeting-1', joinUrl: 'https://teams.microsoft.com/l/meetup-join/test-meeting' }
+                    : null,
+                body: body?.body || { content: '' }
+            };
             if (shouldFailFirstPost && postAttempts === 1) {
                 const timeoutErr = new Error('Microsoft connection timeout');
                 timeoutErr.name = 'TimeoutError';
                 throw timeoutErr;
             }
-            return {
-                ok: true,
-                status: 200,
-                json: async () => ({
-                    id: eventId,
-                    organizer: { emailAddress: { address: organizerEmail } },
-                    isOrganizer: true,
-                    isOnlineMeeting: false,
-                    body: { content: body?.body?.content || '' }
-                })
-            };
+            return { ok: true, status: 201, json: async () => clone(graphEvent) };
         }
 
         // 4. Reconciliation lookup
@@ -189,11 +200,8 @@ function createMockGraphFetch({
                 status: 200,
                 json: async () => ({
                     value: [{
-                        id: eventId,
-                        organizer: { emailAddress: { address: organizerEmail } },
-                        isOrganizer: true,
-                        isOnlineMeeting: false,
-                        body: { content: '<!-- FYP_VIVA_DETAILS_START -->old<!-- FYP_VIVA_DETAILS_END -->' }
+                        ...clone(graphEvent || { id: eventId }),
+                        singleValueExtendedProperties: [{ id: PROPERTY, value: 'test-transaction-id' }]
                     }]
                 })
             };
@@ -201,36 +209,30 @@ function createMockGraphFetch({
 
         // 5. Existing event fetch
         if (options.method === 'GET' && path.includes(eventId)) {
-            return {
-                ok: true,
-                status: 200,
-                json: async () => ({
-                    id: eventId,
-                    organizer: { emailAddress: { address: organizerEmail } },
-                    isOrganizer: true,
-                    isOnlineMeeting: false,
-                    body: { content: '<!-- FYP_VIVA_DETAILS_START -->old<!-- FYP_VIVA_DETAILS_END -->' }
-                })
-            };
+            return { ok: true, status: 200, json: async () => clone(graphEvent || { id: eventId }) };
         }
 
         // 6. Event update
         if (options.method === 'PATCH' && path.includes(eventId)) {
-            return {
-                ok: true,
-                status: 200,
-                json: async () => ({
-                    id: eventId,
-                    attendees: body?.attendees || [],
-                    location: body?.location,
-                    start: body?.start,
-                    end: body?.end
-                })
-            };
+            if (body?.isOnlineMeeting) {
+                graphEvent.isOnlineMeeting = true;
+                graphEvent.onlineMeetingProvider = body.onlineMeetingProvider;
+                graphEvent.onlineMeeting = teamsProvisioningFails ? null : { id: 'teams-meeting-1', joinUrl: 'https://teams.microsoft.com/l/meetup-join/test-meeting' };
+            } else {
+                attendeePatchAttempts += 1;
+                if (failFirstAttendeeUpdate && attendeePatchAttempts === 1) {
+                    return { ok: false, status: 503, json: async () => ({ error: { code: 'ServiceUnavailable', message: 'Temporary failure' } }) };
+                }
+                Object.assign(graphEvent, body);
+                if (body?.body) graphEvent.body = body.body;
+                if (body?.attendees) graphEvent.attendees = body.attendees;
+            }
+            return { ok: true, status: 200, json: async () => clone(graphEvent) };
         }
 
         // 7. Cancellation
         if (options.method === 'POST' && path.includes('/cancel')) {
+            if (graphEvent) graphEvent.isCancelled = true;
             return { ok: true, status: 202, json: async () => ({}) };
         }
 
@@ -373,7 +375,7 @@ test('Scenario 6: Successful Outlook calendar event creation on Academic Admin o
     const result = await publisher.publish(91);
     if (!result.success) console.error('SCENARIO 6 RESULT:', result);
     assert.equal(result.success, true);
-    assert.equal(result.status, 'INVITATION_SENT');
+    assert.equal(result.status, 'EVENT_SYNCED');
     assert.equal(getPublicationRow().graph_event_id, 'graph-evt-101');
     assert.equal(currentSchedule.outlook_event_id, 'graph-evt-101');
 });
@@ -381,7 +383,7 @@ test('Scenario 6: Successful Outlook calendar event creation on Academic Admin o
 // =========================================================================
 // SCENARIO 7: Invitations sent to all three participants
 // =========================================================================
-test('Scenario 7: Invitations sent to all three participants (Student, Supervisor, Assessor)', async () => {
+test('Scenario 7: Graph event contains all three required participant attendees', async () => {
     const { db } = createMockDb();
     const calls = [];
     const graphFetch = createMockGraphFetch({ eventId: 'evt-77', calls });
@@ -453,6 +455,9 @@ test('Scenario 9: Cancelling a viva invokes Graph /cancel endpoint and updates s
     assert.equal(getPublicationRow().status, 'CANCELLED');
     const cancelCalls = calls.filter(c => c.url.includes('/cancel'));
     assert.equal(cancelCalls.length, 1);
+    const retry = await publisher.cancel(91);
+    assert.equal(retry.success, true);
+    assert.equal(calls.filter(c => c.url.includes('/cancel')).length, 1);
 });
 
 // =========================================================================
@@ -594,6 +599,148 @@ test('Scenario 15: VivaEmailService generates official confirmation for student,
 
     assert.equal(results.length, 3);
     assert.deepEqual(results.map(r => r.recipient).sort(), ['Assessor', 'Student', 'Supervisor']);
-    assert.equal(results[0].dispatched, true);
+    assert.equal(results[0].emailSent, false);
     assert.ok(results[0].htmlLength > 500);
+});
+
+test('publishing the same finalized viva twice reuses the event without another attendee update', async () => {
+    const { db } = createMockDb();
+    const calls = [];
+    const graphFetch = createMockGraphFetch({ eventId: 'idempotent-event', calls });
+    const publisher = new VivaMeetingPublisher({ db, getAccessToken: async () => ({ token: generateToken(), email: 'academic.admin@apiit.lk' }), graphFetch,
+        config: { VIVA_ORGANIZER_MODE: 'academic_admin', VIVA_ORGANIZER_EMAIL: 'academic.admin@apiit.lk', VIVA_ORGANIZER_AUTH_USER_ID: '900' } });
+
+    const first = await publisher.publish(91);
+    const second = await publisher.publish(91);
+    assert.equal(first.success, true);
+    assert.equal(first.status, 'EVENT_SYNCED');
+    assert.equal(second.success, true);
+    assert.equal(second.unchanged, true);
+    assert.equal(calls.filter(call => call.method === 'POST' && new URL(call.url).pathname.endsWith('/events')).length, 1);
+    assert.equal(calls.filter(call => call.method === 'PATCH' && new URL(call.url).pathname.includes('idempotent-event')).length, 1);
+});
+
+for (const missing of ['student', 'supervisor', 'assessor']) {
+    test(`publication stops before Graph when the ${missing} has no registered invitation email`, async () => {
+        const { db, currentSchedule } = createMockDb();
+        if (missing === 'student') {
+            const findMany = db.users.findMany.bind(db.users);
+            db.users.findMany = args => args.where.role?.equals === 'student' ? Promise.resolve([]) : findMany(args);
+        } else if (missing === 'supervisor') currentSchedule.supervisors.email = '';
+        else currentSchedule.assessors.email = '';
+        let graphCalls = 0;
+        const publisher = new VivaMeetingPublisher({ db, getAccessToken: async () => ({ token: generateToken(), email: 'academic.admin@apiit.lk' }), graphFetch: async () => { graphCalls++; },
+            config: { VIVA_ORGANIZER_MODE: 'academic_admin', VIVA_ORGANIZER_EMAIL: 'academic.admin@apiit.lk', VIVA_ORGANIZER_AUTH_USER_ID: '900' } });
+        const result = await publisher.publish(91);
+        assert.equal(result.success, false);
+        assert.ok(['STUDENT_EMAIL_MISSING', 'PARTICIPANT_EMAIL_MISSING'].includes(result.code));
+        assert.equal(graphCalls, 0);
+    });
+}
+
+test('publication rejects duplicate participant identities and non-APIIT addresses before Graph', async () => {
+    for (const [label, update, expectedCode] of [
+        ['duplicate', schedule => { schedule.assessors.email = schedule.supervisors.email; }, 'PARTICIPANT_IDENTITY_MISMATCH'],
+        ['non-institutional', schedule => { schedule.assessors.email = 'zachary@example.org'; }, 'PARTICIPANT_DOMAIN_NOT_ALLOWED']
+    ]) {
+        const { db, currentSchedule } = createMockDb();
+        update(currentSchedule);
+        let graphCalls = 0;
+        const publisher = new VivaMeetingPublisher({ db, getAccessToken: async () => ({ token: generateToken(), email: 'academic.admin@apiit.lk' }), graphFetch: async () => { graphCalls++; },
+            config: { VIVA_ORGANIZER_MODE: 'academic_admin', VIVA_ORGANIZER_EMAIL: 'academic.admin@apiit.lk', VIVA_ORGANIZER_AUTH_USER_ID: '900' } });
+        const result = await publisher.publish(91);
+        assert.equal(result.success, false, label);
+        assert.equal(result.code, expectedCode, label);
+        assert.equal(graphCalls, 0, label);
+    }
+});
+
+test('a Graph timeout after event creation reconciles that event and does not POST a second meeting', async () => {
+    const { db, getPublicationRow } = createMockDb();
+    const calls = [];
+    const graphFetch = createMockGraphFetch({ eventId: 'timeout-created-event', shouldFailFirstPost: true, calls });
+    const publisher = new VivaMeetingPublisher({ db, getAccessToken: async () => ({ token: generateToken(), email: 'academic.admin@apiit.lk' }), graphFetch,
+        config: { VIVA_ORGANIZER_MODE: 'academic_admin', VIVA_ORGANIZER_EMAIL: 'academic.admin@apiit.lk', VIVA_ORGANIZER_AUTH_USER_ID: '900' } });
+    const first = await publisher.publish(91);
+    assert.equal(first.success, false);
+    assert.equal(getPublicationRow().creation_uncertain, true);
+    const retry = await publisher.publish(91);
+    assert.equal(retry.success, true);
+    assert.equal(getPublicationRow().graph_event_id, 'timeout-created-event');
+    assert.equal(calls.filter(call => call.method === 'POST' && new URL(call.url).pathname.endsWith('/events')).length, 1);
+});
+
+test('partial Graph failure retains the canonical event ID and retry completes the same event', async () => {
+    const { db, getPublicationRow } = createMockDb();
+    const calls = [];
+    const graphFetch = createMockGraphFetch({ eventId: 'partial-event', failFirstAttendeeUpdate: true, calls });
+    const publisher = new VivaMeetingPublisher({ db, getAccessToken: async () => ({ token: generateToken(), email: 'academic.admin@apiit.lk' }), graphFetch,
+        config: { VIVA_ORGANIZER_MODE: 'academic_admin', VIVA_ORGANIZER_EMAIL: 'academic.admin@apiit.lk', VIVA_ORGANIZER_AUTH_USER_ID: '900' } });
+    const first = await publisher.publish(91);
+    assert.equal(first.success, false);
+    assert.equal(getPublicationRow().graph_event_id, 'partial-event');
+    const retry = await publisher.publish(91);
+    assert.equal(retry.success, true);
+    assert.equal(calls.filter(call => call.method === 'POST' && new URL(call.url).pathname.endsWith('/events')).length, 1);
+    assert.deepEqual(calls.filter(call => call.method === 'PATCH' && new URL(call.url).pathname.includes('partial-event')).at(-1).body.attendees.map(a => a.emailAddress.address).sort(),
+        ['alan.smith@apiit.lk', 'cb004@apiit.lk', 'zachary@apiit.lk']);
+});
+
+test('a published physical event can be upgraded in place to Teams without creating a second event', async () => {
+    const { db, currentSchedule } = createMockDb();
+    currentSchedule.attendance_mode = 'PHYSICAL';
+    currentSchedule.venue = 'Room 302';
+    const calls = [];
+    const graphFetch = createMockGraphFetch({ eventId: 'physical-to-teams-event', calls });
+    const publisher = new VivaMeetingPublisher({ db, getAccessToken: async () => ({ token: generateToken(), email: 'academic.admin@apiit.lk' }), graphFetch,
+        config: { VIVA_ORGANIZER_MODE: 'academic_admin', VIVA_ORGANIZER_EMAIL: 'academic.admin@apiit.lk', VIVA_ORGANIZER_AUTH_USER_ID: '900' } });
+    assert.equal((await publisher.publish(91)).success, true);
+    currentSchedule.attendance_mode = 'ONLINE';
+    currentSchedule.venue = 'Microsoft Teams';
+    const update = await publisher.publish(91);
+    assert.equal(update.success, true);
+    assert.equal(update.teamsJoinUrl, 'https://teams.microsoft.com/l/meetup-join/test-meeting');
+    assert.equal(calls.filter(call => call.method === 'POST' && new URL(call.url).pathname.endsWith('/events')).length, 1);
+    assert.ok(calls.some(call => call.method === 'PATCH' && call.body?.isOnlineMeeting === true));
+});
+
+test('Teams provisioning failure reports a sync failure and retains the single organizer event', async () => {
+    const { db, getPublicationRow } = createMockDb(createTestSchedule(91, { attendance_mode: 'ONLINE', venue: 'Microsoft Teams' }));
+    const calls = [];
+    const graphFetch = createMockGraphFetch({ eventId: 'teams-failure-event', teamsProvisioningFails: true, calls });
+    const publisher = new VivaMeetingPublisher({ db, getAccessToken: async () => ({ token: generateToken(), email: 'academic.admin@apiit.lk' }), graphFetch,
+        config: { VIVA_ORGANIZER_MODE: 'academic_admin', VIVA_ORGANIZER_EMAIL: 'academic.admin@apiit.lk', VIVA_ORGANIZER_AUTH_USER_ID: '900' } });
+    const result = await publisher.publish(91);
+    assert.equal(result.success, false);
+    assert.equal(result.code, 'TEAMS_PROVISIONING');
+    assert.equal(getPublicationRow().graph_event_id, 'teams-failure-event');
+    assert.equal(calls.filter(call => call.method === 'POST' && new URL(call.url).pathname.endsWith('/events')).length, 1);
+    assert.equal(calls.some(call => call.method === 'PATCH' && call.body?.attendees?.length), false);
+});
+
+test('expired organizer token refresh failure does not return or reuse the expired access token', async () => {
+    const MicrosoftGraphService = require('../services/microsoftGraphService');
+    const db = { microsoft_integrations: {
+        async findUnique() { return { id: 44, user_id: 900, microsoft_email: 'academic.admin@apiit.lk', is_connected: true,
+            access_token: 'expired-access-token', refresh_token: 'refresh-secret', token_expiry: new Date(Date.now() - 1000) }; },
+        async update() { throw new Error('Unexpected token update'); }
+    } };
+    let refreshCalled = false;
+    await assert.rejects(MicrosoftGraphService.getValidAccessToken(900, {
+        db,
+        credentials: { clientId: 'test-client', clientSecret: 'test-secret', tenantId: 'test-tenant' },
+        fetchImpl: async () => { refreshCalled = true; return { ok: false, json: async () => ({ error: 'invalid_grant' }) }; }
+    }), error => error.code === 'TOKEN_REFRESH_FAILED' && !error.message.includes('expired-access-token'));
+    assert.equal(refreshCalled, true);
+});
+
+test('invalid Microsoft access token is reported as an authentication failure without creating an event', async () => {
+    const { db } = createMockDb();
+    const publisher = new VivaMeetingPublisher({ db, getAccessToken: async () => ({ token: generateToken(), email: 'academic.admin@apiit.lk' }),
+        graphFetch: async () => ({ ok: false, status: 401, json: async () => ({ error: { code: 'InvalidAuthenticationToken', message: 'Expired' } }) }),
+        config: { VIVA_ORGANIZER_MODE: 'academic_admin', VIVA_ORGANIZER_EMAIL: 'academic.admin@apiit.lk', VIVA_ORGANIZER_AUTH_USER_ID: '900' } });
+    const result = await publisher.publish(91);
+    assert.equal(result.success, false);
+    assert.equal(result.code, 'MICROSOFT_AUTH_FAILED');
+    assert.doesNotMatch(result.error, /Bearer|expired-access-token|refresh-secret/i);
 });

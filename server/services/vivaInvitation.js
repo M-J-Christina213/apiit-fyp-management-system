@@ -5,6 +5,13 @@ const clean = value => String(value ?? '').trim();
 const escapeHtml = value => clean(value).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const email = value => clean(value).toLowerCase();
 const validEmail = value => /^[^\s@<>(),;:\\"]+@[^\s@<>(),;:\\"]+\.[a-z]{2,}$/i.test(value) && value.length <= 254;
+function isInstitutionEmail(value, config = process.env) {
+    if (!validEmail(email(value))) return false;
+    const domain = email(value).split('@')[1];
+    const allowedDomains = String(config.VIVA_ALLOWED_EMAIL_DOMAINS || 'apiit.lk')
+        .split(',').map(item => item.trim().toLowerCase()).filter(Boolean);
+    return allowedDomains.some(allowed => domain === allowed || domain.endsWith(`.${allowed}`));
+}
 const normalizedName = value => clean(value).toLowerCase().replace(/\b(professor|prof|doctor|dr|mr|mrs|ms)\.?\s*/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
 
 class PublicationError extends Error {
@@ -30,7 +37,8 @@ function wallTime(value) {
 
 function scheduleTiming(schedule) {
     const date = schedule.date instanceof Date ? schedule.date.toISOString().slice(0, 10) : clean(schedule.date).slice(0, 10);
-    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || Number.isNaN(Date.parse(date))) throw new PublicationError('INVALID_DATE', 'Set the viva date before publishing.');
+    const parsedDate = /^\d{4}-\d{2}-\d{2}$/.test(date) ? new Date(`${date}T00:00:00.000Z`) : null;
+    if (!parsedDate || Number.isNaN(parsedDate.getTime()) || parsedDate.toISOString().slice(0, 10) !== date) throw new PublicationError('INVALID_DATE', 'Set a valid viva date before publishing.');
     const startClock = wallTime(schedule.start_time);
     const endClock = wallTime(schedule.end_time);
     const start = new Date(`${date}T${startClock}+05:30`);
@@ -47,17 +55,20 @@ function scheduleTiming(schedule) {
         end: { dateTime: end.toISOString().replace(/\.000Z$/, ''), timeZone: 'UTC' } };
 }
 
-async function resolvePeople(db, schedule) {
+async function resolvePeople(db, schedule, config = process.env) {
     const student = schedule.students;
     if (!student?.cb_no) throw new PublicationError('STUDENT_EMAIL_MISSING', 'Student ID is missing. Correct the assigned student record.');
     const studentUsers = await db.users.findMany({ where: { role: { equals: 'student', mode: 'insensitive' }, email: { startsWith: `${student.cb_no}@`, mode: 'insensitive' } }, select: { id: true, email: true, name: true } });
     const matches = studentUsers.filter(u => email(u.email).split('@')[0] === clean(student.cb_no).toLowerCase());
     if (matches.length !== 1) throw new PublicationError('STUDENT_EMAIL_MISSING', `Student ${student.student_name} (${student.cb_no}) needs one registered student account with an unambiguous email address. No invitation was sent.`);
+    if (!validEmail(email(matches[0].email))) throw new PublicationError('PARTICIPANT_EMAIL_MISSING', 'The registered student account does not contain a valid email address. Correct the student account before publishing.');
+    if (!isInstitutionEmail(matches[0].email, config)) throw new PublicationError('PARTICIPANT_DOMAIN_NOT_ALLOWED', `The registered student email ${email(matches[0].email)} is outside the configured APIIT email domains. Correct the student account before publishing.`);
     const people = [{ role: 'Student', id: student.id, name: clean(student.student_name), email: email(matches[0].email) }];
     for (const [role, id, record] of [['Supervisor', schedule.supervisor_id, schedule.supervisors], ['Assessor', schedule.assessor_id, schedule.assessors]]) {
         if (!id || !record || record.id !== id) throw new PublicationError('PARTICIPANT_MISSING', `Assigned ${role.toLowerCase()} is missing or does not match this viva's assignment.`);
         const address = email(record.email);
         if (!validEmail(address)) throw new PublicationError('PARTICIPANT_EMAIL_MISSING', `${role} ${record.name || `#${id}`} needs a valid email address. Correct the assigned ${role.toLowerCase()} record.`);
+        if (!isInstitutionEmail(address, config)) throw new PublicationError('PARTICIPANT_DOMAIN_NOT_ALLOWED', `${role} ${record.name || `#${id}`} needs an email address in the configured APIIT email domains.`);
         const accounts = await db.users.findMany({ where: { email: { equals: address, mode: 'insensitive' } }, select: { id: true, email: true, name: true } });
         if (accounts.length > 1) throw new PublicationError('PARTICIPANT_AMBIGUOUS', `${role} email ${address} matches multiple accounts. Correct the duplicate accounts.`);
         const accountName = clean(accounts[0]?.name);
@@ -67,12 +78,13 @@ async function resolvePeople(db, schedule) {
         people.push({ role, id, name: clean(record.name), email: address });
     }
     for (const person of people) {
-        if (!person.name || !validEmail(person.email)) throw new PublicationError('PARTICIPANT_EMAIL_MISSING', `${person.role} needs a correct name and valid email address.`);
+        if (!person.name || !isInstitutionEmail(person.email, config)) throw new PublicationError('PARTICIPANT_EMAIL_MISSING', `${person.role} needs a correct name and valid APIIT email address.`);
     }
     const byEmail = new Map();
     for (const person of people) {
         const existing = byEmail.get(person.email);
         if (existing && normalizedName(existing.name) !== normalizedName(person.name)) throw new PublicationError('PARTICIPANT_IDENTITY_MISMATCH', `Email ${person.email} is assigned to different participant names. Correct the participant records.`);
+        if (existing) throw new PublicationError('PARTICIPANT_EMAIL_DUPLICATE', `The same email address ${person.email} is assigned to more than one viva participant. Each participant must have a distinct APIIT account.`);
         if (!existing) byEmail.set(person.email, person);
     }
     return { people, unique: [...byEmail.values()] };
@@ -91,7 +103,7 @@ function meetingDetails(schedule, period) {
     return { ...timing, online, mode, venue, stage,
         assessmentName: clean(period.name) || `${stage} Viva`,
         batch: clean(schedule.batch_code || schedule.students?.batches?.batch_code || schedule.students?.batches?.batch_intake) || 'Not recorded',
-        project: projects.length === 1 ? projects[0] : null };
+        project: projects.length ? projects.join('; ') : 'Not recorded' };
 }
 
 const START = '<!-- FYP_VIVA_DETAILS_START -->';
@@ -100,7 +112,7 @@ function renderInvitation(schedule, details, people, joinUrl = null) {
     const student = people.find(p => p.role === 'Student');
     const staff = role => { const p = people.find(v => v.role === role); return `${p.name} (${p.email})`; };
     const rows = [ ['Assessment', details.assessmentName], ['Student', `${student.name} (${schedule.students.cb_no})`],
-        ['Batch', details.batch], ...(details.project ? [['Project title', details.project]] : []),
+        ['Batch', details.batch], ['Project title', details.project],
         ['Date', details.displayDate], ['Time', `${details.displayStart} – ${details.displayEnd}`], ['Duration', `${details.duration} minutes`],
         ['Time zone', 'Sri Lanka time (UTC+05:30)'], ['Supervisor', staff('Supervisor')], ['Assessor', staff('Assessor')],
         ['Mode', details.mode], ...(details.mode !== 'ONLINE' ? [['Venue / room', details.venue]] : []) ];
@@ -122,4 +134,4 @@ function subjectFor(schedule, details, people) {
 }
 const fingerprint = value => crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
-module.exports = { PublicationError, TIME_ZONE, email, validEmail, teamsLink, wallTime, scheduleTiming, resolvePeople, meetingDetails, renderInvitation, replaceInvitationBody, subjectFor, fingerprint };
+module.exports = { PublicationError, TIME_ZONE, email, validEmail, isInstitutionEmail, teamsLink, wallTime, scheduleTiming, resolvePeople, meetingDetails, renderInvitation, replaceInvitationBody, subjectFor, fingerprint };

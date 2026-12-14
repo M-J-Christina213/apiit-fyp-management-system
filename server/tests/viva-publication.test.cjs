@@ -70,6 +70,7 @@ test('does not allow live publication without the explicit Academic Admin organi
 test('creates exactly one organizer-owned meeting and invites the actual three participants once', async () => {
     const { db, current, getRow } = fakeDb();
     const calls = [];
+    let storedEvent;
     const graphFetch = async (url, options) => {
         const body = options.body && JSON.parse(options.body);
         calls.push({ url, method: options.method, body });
@@ -77,14 +78,23 @@ test('creates exactly one organizer-owned meeting and invites the actual three p
         let payload = {};
         if (path === '/v1.0/me') payload = { mail: 'academic.admin@apiit.lk', userPrincipalName: 'academic.admin@apiit.lk' };
         else if (path.endsWith('/calendar')) payload = { id: 'calendar-1', owner: { address: 'academic.admin@apiit.lk' }, canEdit: true, allowedOnlineMeetingProviders: ['teamsForBusiness'] };
-        else if (options.method === 'POST') payload = { id: 'event-1', organizer: { emailAddress: { address: 'academic.admin@apiit.lk' } }, isOrganizer: true, isOnlineMeeting: true, onlineMeeting: { joinUrl: 'https://teams.microsoft.com/l/meetup-join/meeting' }, body: { content: body.body.content } };
-        else if (options.method === 'PATCH') payload = { id: 'event-1', attendees: body.attendees, onlineMeeting: { joinUrl: 'https://teams.microsoft.com/l/meetup-join/meeting' } };
+        else if (options.method === 'POST') {
+            storedEvent = { ...body, id: 'event-1', organizer: { emailAddress: { address: 'academic.admin@apiit.lk' } }, isOrganizer: true, isCancelled: false, attendees: [], isOnlineMeeting: true, onlineMeeting: { joinUrl: 'https://teams.microsoft.com/l/meetup-join/meeting' } };
+            payload = storedEvent;
+        }
+        else if (options.method === 'GET' && path.includes('/events/event-1')) payload = storedEvent;
+        else if (options.method === 'PATCH') {
+            Object.assign(storedEvent, body);
+            if (body.body) storedEvent.body = body.body;
+            payload = storedEvent;
+        }
         return { ok: true, status: 200, json: async () => payload };
     };
     const config = { VIVA_ORGANIZER_MODE: 'academic_admin', VIVA_ORGANIZER_EMAIL: 'academic.admin@apiit.lk', VIVA_ORGANIZER_AUTH_USER_ID: '900' };
     const publisher = new VivaMeetingPublisher({ db, getAccessToken: async () => ({ token: token(), email: 'academic.admin@apiit.lk' }), graphFetch, config });
     const result = await publisher.publish(91);
     assert.equal(result.success, true);
+    assert.equal(result.status, 'EVENT_SYNCED');
     assert.equal(getRow().graph_event_id, 'event-1');
     assert.equal(current.outlook_event_id, 'event-1');
     const creates = calls.filter(c => c.method === 'POST' && c.url.endsWith('/events'));

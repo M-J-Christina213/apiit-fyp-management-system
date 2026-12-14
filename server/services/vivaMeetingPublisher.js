@@ -6,7 +6,40 @@ const {
 
 const GRAPH = 'https://graph.microsoft.com/v1.0';
 const PROPERTY = 'String {d9d4ad2e-2d76-42a1-9f43-ed07acee9ed1} Name APIITFypVivaPublication';
+const LEASE_MS = 180000;
+const EVENT_FIELDS = 'id,subject,start,end,location,attendees,body,isOnlineMeeting,onlineMeeting,onlineMeetingProvider,organizer,isCancelled,isOrganizer';
 const include = { students: { include: { batches: true, student_fyp_records: true } }, supervisors: true, assessors: true, viva_periods: true, viva_outlook_events: true };
+
+function utcMilliseconds(value) {
+    if (!value) return null;
+    let dateTime = typeof value === 'string' ? value : value.dateTime;
+    if (!dateTime) return null;
+    dateTime = String(dateTime).replace(/\.(\d{3})\d+/, '.$1');
+    if (!/(?:Z|[+-]\d{2}:?\d{2})$/i.test(dateTime) && String(value.timeZone || '').toUpperCase() === 'UTC') dateTime += 'Z';
+    const milliseconds = Date.parse(dateTime);
+    return Number.isFinite(milliseconds) ? milliseconds : null;
+}
+
+function ownedInvitationSection(body = '') {
+    const startMarker = '<!-- FYP_VIVA_DETAILS_START -->';
+    const endMarker = '<!-- FYP_VIVA_DETAILS_END -->';
+    const start = body.indexOf(startMarker);
+    const end = body.indexOf(endMarker);
+    return start >= 0 && end >= start ? body.slice(start, end + endMarker.length) : null;
+}
+
+function eventMatchesDesired(event, { common, attendees, body, online }) {
+    if (!event || event.subject !== common.subject || event.location?.displayName !== common.location.displayName) return false;
+    if (utcMilliseconds(event.start) !== utcMilliseconds(common.start) || utcMilliseconds(event.end) !== utcMilliseconds(common.end)) return false;
+    if (Boolean(event.isOnlineMeeting) !== Boolean(online) || ownedInvitationSection(event.body?.content || '') !== ownedInvitationSection(body)) return false;
+    const actual = (event.attendees || []).map(item => ({ email: email(item.emailAddress?.address), type: String(item.type || '').toLowerCase() }))
+        .sort((a, b) => a.email.localeCompare(b.email));
+    const expected = attendees.map(item => ({ email: email(item.emailAddress.address), type: String(item.type).toLowerCase() }))
+        .sort((a, b) => a.email.localeCompare(b.email));
+    return JSON.stringify(actual) === JSON.stringify(expected);
+}
+
+const pause = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
 
 class VivaMeetingPublisher {
     constructor({ db, getAccessToken, graphFetch = (...args) => fetch(...args), config = process.env }) {
@@ -24,7 +57,7 @@ class VivaMeetingPublisher {
     async context(id) {
         const schedule = await this.db.viva_schedules.findUnique({ where: { id: Number(id) }, include });
         if (!schedule) throw new PublicationError('SCHEDULE_NOT_FOUND', 'Viva schedule not found.');
-        const participants = await resolvePeople(this.db, schedule);
+        const participants = await resolvePeople(this.db, schedule, this.config);
         return { schedule, period: schedule.viva_periods, ...participants, details: meetingDetails(schedule, schedule.viva_periods) };
     }
 
@@ -64,7 +97,13 @@ class VivaMeetingPublisher {
             throw failure;
         }
         if (!response.ok || data.error) {
-            const failure = new PublicationError(data.error?.code || 'GRAPH_ERROR', `Microsoft Graph ${response.status}: ${data.error?.message || 'Calendar request failed'}. Check the organizer connection, Exchange calendar delegation and Teams capabilities.`);
+            const code = response.status === 401 ? 'MICROSOFT_AUTH_FAILED' : response.status === 403 ? 'GRAPH_PERMISSION_DENIED' : (data.error?.code || 'GRAPH_ERROR');
+            const message = response.status === 401
+                ? 'Microsoft rejected the organizer access token. Reconnect the configured organizer account and retry.'
+                : response.status === 403
+                    ? `Microsoft denied calendar access (${data.error?.code || 'permission denied'}). Verify delegated Graph permissions and organizer calendar delegation.`
+                    : `Microsoft Graph ${response.status}: ${data.error?.message || 'Calendar request failed'}. Check the organizer connection, Exchange calendar delegation and Teams capabilities.`;
+            const failure = new PublicationError(code, message);
             failure.httpStatus = response.status;
             failure.uncertain = response.status >= 500;
             throw failure;
@@ -105,8 +144,23 @@ class VivaMeetingPublisher {
     }
 
     async save(id, owner, data) {
-        const saved = await this.table().updateMany({ where: { viva_schedule_id: id, lease_owner: owner }, data });
+        const saved = await this.table().updateMany({ where: { viva_schedule_id: id, lease_owner: owner }, data: { ...data, lease_expires_at: new Date(Date.now() + LEASE_MS) } });
         if (saved.count !== 1) throw new PublicationError('PUBLICATION_LOCK_LOST', 'Another publication operation took over. Retry to reconcile the canonical event.');
+    }
+
+    async getEvent(auth, events, id) {
+        const query = new URLSearchParams({ '$select': EVENT_FIELDS });
+        return this.graph(auth, 'GET', `${events}/${encodeURIComponent(id)}?${query}`);
+    }
+
+    async getEventWithTeamsLink(auth, events, id) {
+        let event;
+        for (let attempt = 0; attempt < 3; attempt++) {
+            event = await this.getEvent(auth, events, id);
+            if (teamsLink(event.onlineMeeting?.joinUrl)) return event;
+            if (attempt < 2) await pause(300 * (attempt + 1));
+        }
+        return event;
     }
 
     async publicationState(id) {
@@ -129,7 +183,7 @@ class VivaMeetingPublisher {
             if (previous.status === 'CANCELLED') return { success: operation === 'cancel', status: 'CANCELLED', error: operation === 'publish' ? 'Cancelled meetings are not recreated automatically.' : undefined, message: 'Meeting already cancelled.' };
             owner = randomUUID();
             const claim = await this.table().updateMany({ where: { viva_schedule_id: id, OR: [ { lease_expires_at: null }, { lease_expires_at: { lt: new Date() } } ] },
-                data: { lease_owner: owner, lease_expires_at: new Date(Date.now() + 120000), status: 'PUBLISHING', last_error: null } });
+                data: { lease_owner: owner, lease_expires_at: new Date(Date.now() + LEASE_MS), status: 'PUBLISHING', last_error: null } });
             if (claim.count !== 1) return { success: false, status: 'PUBLISHING', code: 'PUBLICATION_IN_PROGRESS', error: 'A publication is already in progress. Wait, then refresh; no second meeting was created.' };
             const row = await this.table().findUnique({ where: { viva_schedule_id: id } });
             if (operation === 'cancel') return await this.cancelClaimed(id, owner, row, schedule);
@@ -149,22 +203,26 @@ class VivaMeetingPublisher {
         if (!row.graph_event_id && (context.schedule.outlook_event_id || context.schedule.viva_outlook_events?.length)) throw new PublicationError('LEGACY_EVENT_REVIEW_REQUIRED', 'This viva has legacy calendar entries with unverified ownership. Review/cancel them deliberately in the original organizer calendar before republication. No legacy event was changed or deleted.');
         if (!row.graph_event_id && !['FINALIZED', 'PUBLISHED'].includes(context.schedule.status)) throw new PublicationError('NOT_FINALIZED', 'Finalize the local viva schedule before sending its invitation.');
         const desiredOrganizer = await this.organizer(context);
+        if (context.unique.length !== 3) throw new PublicationError('PARTICIPANTS_INCOMPLETE', 'The viva must have three distinct participants: one student, one assigned supervisor, and one assigned assessor.');
+        if (context.unique.some(person => person.email === desiredOrganizer.email)) throw new PublicationError('ORGANIZER_IS_PARTICIPANT', 'The configured organizer mailbox cannot also be a viva participant. Assign a distinct participant account before publishing.');
         if (row.organizer_email && (row.organizer_email !== desiredOrganizer.email || row.auth_user_id !== desiredOrganizer.authUserId || (desiredOrganizer.calendarId && row.organizer_calendar_id !== desiredOrganizer.calendarId))) throw new PublicationError('ORGANIZER_CHANGED', 'This meeting is bound to its saved organizer/calendar. Restore that configuration; it cannot be moved by creating a replacement event.');
         if (row.organizer_calendar_id) desiredOrganizer.calendarId = row.organizer_calendar_id;
         const authorized = await this.authorize(desiredOrganizer, context.details.online);
         const { auth, organizer, events } = authorized;
         await this.save(id, owner, { organizer_email: organizer.email, organizer_calendar_id: organizer.calendarId, auth_user_id: organizer.authUserId, token_owner_email: organizer.tokenOwner });
         let event;
-        if (row.graph_event_id) event = await this.graph(auth, 'GET', `${events}/${encodeURIComponent(row.graph_event_id)}`);
+        let graphEventUpdated = false;
+        if (row.graph_event_id) event = await this.getEvent(auth, events, row.graph_event_id);
         else if (row.creation_uncertain) {
             const filter = `singleValueExtendedProperties/Any(ep: ep/id eq '${PROPERTY}' and ep/value eq '${row.transaction_id}')`;
             const found = await this.graph(auth, 'GET', `${events}?${new URLSearchParams({ '$filter': filter, '$expand': 'singleValueExtendedProperties' })}`);
             if (found.value?.length !== 1) throw new PublicationError('CREATION_RECONCILIATION_REQUIRED', 'A previous create attempt may have reached Microsoft. The canonical event could not be uniquely reconciled; no second create was attempted. Ask IT to review the organizer calendar, then retry.');
             event = found.value[0];
             await this.save(id, owner, { graph_event_id: event.id, creation_uncertain: false });
+            event = await this.getEvent(auth, events, event.id);
         }
         const subject = subjectFor(context.schedule, context.details, context.people);
-        const attendees = context.unique.filter(p => p.email !== organizer.email).map(p => ({ emailAddress: { name: p.name, address: p.email }, type: 'required' }));
+        const attendees = context.people.map(p => ({ emailAddress: { name: p.name, address: p.email }, type: 'required' }));
         const common = { subject, start: context.details.start, end: context.details.end,
             location: { displayName: context.details.venue }, showAs: 'busy', isReminderOn: true, reminderMinutesBeforeStart: 15, responseRequested: true };
         if (!event) {
@@ -177,28 +235,40 @@ class VivaMeetingPublisher {
             catch (error) { if (!error.uncertain) await this.save(id, owner, { creation_uncertain: false }); throw error; }
             if (!event.id) throw new PublicationError('CREATION_RECONCILIATION_REQUIRED', 'Microsoft returned no event ID. Retry reconciliation; no replacement event will be sent.');
             await this.save(id, owner, { graph_event_id: event.id, creation_uncertain: false });
+            graphEventUpdated = true;
+            event = await this.getEvent(auth, events, event.id);
         }
         if (event.isCancelled) throw new PublicationError('MEETING_CANCELLED', 'The canonical organizer event was cancelled. It will not be recreated automatically.');
         if (event.organizer && email(event.organizer.emailAddress?.address) !== organizer.email) throw new PublicationError('ORGANIZER_MISMATCH', 'The returned event organizer does not match the verified calendar owner. No invitation update was sent.');
         if (event.isOrganizer === false) throw new PublicationError('ORGANIZER_MISMATCH', 'Microsoft returned an attendee copy instead of the organizer event.');
-        if (context.details.online && !event.isOnlineMeeting) throw new PublicationError('MEETING_MODE_REVIEW_REQUIRED', 'This existing physical event has no Teams meeting. Review the organizer event before changing meeting mode; no unrelated Teams meeting was created.');
+        if (event.isOnlineMeeting && !context.details.online) throw new PublicationError('ONLINE_MEETING_CANNOT_BE_DISABLED', 'Microsoft Graph cannot turn an existing Teams-enabled Outlook event back into an offline event. Keep this viva hybrid/online or cancel it and create a new physical schedule.');
+        if (context.details.online && !event.isOnlineMeeting) {
+            await this.graph(auth, 'PATCH', `${events}/${encodeURIComponent(event.id)}`, { isOnlineMeeting: true, onlineMeetingProvider: 'teamsForBusiness' });
+            graphEventUpdated = true;
+            event = await this.getEventWithTeamsLink(auth, events, event.id);
+            if (!event.isOnlineMeeting) throw new PublicationError('TEAMS_PROVISIONING', 'Microsoft did not enable Teams on the canonical event. Retry this same event after checking the organizer mailbox Teams configuration.');
+        }
         if (context.details.online && !teamsLink(event.onlineMeeting?.joinUrl)) {
-            event = await this.graph(auth, 'GET', `${events}/${encodeURIComponent(event.id)}`);
+            event = await this.getEventWithTeamsLink(auth, events, event.id);
             if (!teamsLink(event.onlineMeeting?.joinUrl)) throw new PublicationError('TEAMS_PROVISIONING', 'The canonical event exists, but Teams is still being provisioned or its URL is invalid. Retry publishing this same event. No attendee invitation was sent yet.');
         }
         const link = context.details.online ? teamsLink(event.onlineMeeting.joinUrl) : null;
         const owned = renderInvitation(context.schedule, context.details, context.people, link);
         const hash = fingerprint({ ...common, attendees, body: owned });
-        if (row.content_hash !== hash) {
+        if (!eventMatchesDesired(event, { common, attendees, body: owned, online: context.details.online })) {
             const body = replaceInvitationBody(event.body?.content || '', owned, Boolean(event.isOnlineMeeting));
-            const updated = await this.graph(auth, 'PATCH', `${events}/${encodeURIComponent(event.id)}`, { ...common, attendees, body: { contentType: 'HTML', content: body } });
-            event = { ...event, ...updated, id: event.id };
+            await this.graph(auth, 'PATCH', `${events}/${encodeURIComponent(event.id)}`, { ...common, attendees, body: { contentType: 'HTML', content: body } });
+            graphEventUpdated = true;
+            event = await this.getEvent(auth, events, event.id);
+            if (!eventMatchesDesired(event, { common, attendees, body: owned, online: context.details.online })) {
+                throw new PublicationError('EVENT_SYNC_NOT_CONFIRMED', 'Microsoft accepted an event update but the organizer event does not yet show all requested details and three attendees. Retry to reconcile the same event.');
+            }
         }
         const responses = (event.attendees || []).map(a => ({ email: email(a.emailAddress?.address), name: a.emailAddress?.name, response: a.status?.response || 'notResponded', time: a.status?.time || null }));
-        await this.save(id, owner, { status: 'INVITATION_SENT', last_error: null, content_hash: hash, attendee_responses: responses, teams_join_url: link });
-        await this.db.viva_schedules.update({ where: { id }, data: { outlook_event_id: event.id, teams_join_url: link, outlook_sync_status: 'INVITATION_SENT', outlook_sync_error: null } });
-        return { success: true, status: 'INVITATION_SENT', eventId: event.id, organizer: organizer.email, teamsJoinUrl: link, responses,
-            unchanged: row.content_hash === hash, message: 'Microsoft accepted the meeting invitation/update. Delivery and attendee acceptance are not verified.' };
+        await this.save(id, owner, { status: 'EVENT_SYNCED', last_error: null, content_hash: hash, attendee_responses: responses, teams_join_url: link });
+        await this.db.viva_schedules.update({ where: { id }, data: { outlook_event_id: event.id, teams_meeting_id: context.details.online ? (event.onlineMeeting?.id || null) : null, teams_join_url: link, outlook_sync_status: 'EVENT_SYNCED', outlook_sync_error: null } });
+        return { success: true, status: 'EVENT_SYNCED', eventId: event.id, organizer: organizer.email, teamsJoinUrl: link, responses,
+            unchanged: !graphEventUpdated, message: 'Microsoft Graph confirmed the canonical organizer event with all three required attendees. Invitation delivery and participant acceptance are not verified.' };
     }
 
     async cancelClaimed(id, owner, row, schedule) {
